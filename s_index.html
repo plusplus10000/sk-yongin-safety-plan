@@ -7667,17 +7667,17 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
  }
  const c=credentials();status(c?'기기 인증 확인 중…':'기기 미등록 · 마스터에게 16자리 등록코드를 요청하세요.');if(c)checkAccess();
  let registerBusy=false;
- window.plan70RegisterDevice=async function(name,code,progress){
+ window.plan70RegisterDevice=async function(name,code,progress,masterGrant){
   if(registerBusy)throw Error('기기 등록 요청이 진행 중입니다. 결과를 확인한 후 다시 시도하세요.');
   registerBusy=true;
   const notify=message=>{status(message);if(typeof progress==='function')progress(message)};
   try{
    if(!planFolderHandle)throw Error('먼저 저장 폴더를 선택하세요.');
    const clean=String(code||'').replace(/\s/g,'').toUpperCase();
-   if(!/^[A-F0-9]{16}$/.test(clean))throw Error('마스터가 발급한 16자리 등록코드를 입력하세요.');
+   if(!masterGrant&&!/^[A-F0-9]{16}$/.test(clean))throw Error('마스터가 발급한 16자리 등록코드를 입력하세요.');
    const label=String(name||'').trim()||('브라우저 / '+new Date().toLocaleDateString('ko-KR'));
    const id='d_'+randomHex(12);
-   const result=await serverRequest('registerDevice',{deviceId:id,deviceLabel:label,registrationCode:clean},notify);
+   const result=await serverRequest(masterGrant?'masterMailRegisterDevice':'registerDevice',masterGrant?{deviceId:id,deviceLabel:label,masterEmailGrant:masterGrant}:{deviceId:id,deviceLabel:label,registrationCode:clean},notify);
    if(!result?.deviceId||!result?.deviceToken)throw Error('서버 응답에 새 기기 인증정보가 없습니다. 관리자에게 문의하세요.');
    const record={deviceId:result.deviceId,deviceToken:result.deviceToken,userId:result.userId,userName:result.userName,deviceLabel:label};
    // Do not touch the old registration token until the server confirms success.
@@ -7699,6 +7699,13 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
    notify('기기 등록 완료 · '+(result.userName||label)+' · '+roleName(result.role));
    return result;
   }finally{registerBusy=false;}
+ };
+ // 마스터 Gmail 인증만 추가. 기존 일반 기기 등록 공통 처리는 재사용합니다.
+ window.plan70MasterMailSend=progress=>serverRequest('masterMailSend',{},progress);
+ window.plan70MasterMailVerifyRegister=async(name,pin,progress)=>{
+  const approved=await serverRequest('masterMailVerify',{code:String(pin||'').trim()},progress);
+  if(!approved?.masterEmailGrant)throw Error('마스터 Gmail 인증 승인을 확인하지 못했습니다.');
+  return window.plan70RegisterDevice(name,'',progress,approved.masterEmailGrant);
  };
  $70('plan70Register').onclick=()=>run('등록코드 확인 중…',async()=>{
   if(credentials()&&!window.plan73IsRegistering?.()&&!confirm('이 기기에는 기존 등록정보가 있습니다. 새 코드로 교체 등록하시겠습니까? 기존 저장 자료는 보존됩니다.'))return;
@@ -7735,6 +7742,47 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
   }
   table.append(body);wrap.append(table);return r.devices?.length||0;
  }
+
+ // 기존 마스터만 접근: Gmail 주소는 출력하거나 미리 채우지 않습니다.
+ const masterMailSection=document.createElement('div');
+ masterMailSection.id='planMasterMailChange';
+ masterMailSection.innerHTML=`<h4>마스터 Gmail 변경</h4>
+ <p class="plan70-hint">기존 Gmail과 새 Gmail로 각각 인증한 후 변경합니다. 현재 Gmail 주소는 표시하지 않습니다.</p>
+ <button type="button" id="planMasterMailBegin">마스터 Gmail 변경</button>
+ <div id="planMasterMailOldStep" hidden><label for="planMasterMailOldPin">기존 Gmail로 받은 6자리 인증번호</label><input id="planMasterMailOldPin" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6자리 인증번호"><button type="button" id="planMasterMailOldConfirm">기존 Gmail 인증</button></div>
+ <div id="planMasterMailNewStep" hidden><label for="planMasterMailNewAddress">새 Gmail 주소</label><input type="email" id="planMasterMailNewAddress" autocomplete="off" placeholder="변경할 새 Gmail"><button type="button" id="planMasterMailSendNew">새 Gmail 인증번호 받기</button><div id="planMasterMailNewVerify" hidden><label for="planMasterMailNewPin">새 Gmail로 받은 6자리 인증번호</label><input id="planMasterMailNewPin" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6자리 인증번호"><button type="button" id="planMasterMailFinish">새 Gmail 인증 후 변경</button></div></div>
+ <div id="planMasterMailNotice" role="status" aria-live="polite"></div>`;
+ $70('plan71Master').append(masterMailSection);
+ let masterChangeProof='';
+ const masterMailNotice=message=>$70('planMasterMailNotice').textContent=message;
+ const masterMailPin=id=>{const pin=String($70(id).value||'').trim();if(!/^\d{6}$/.test(pin))throw Error('6자리 숫자 인증번호를 입력하세요.');return pin};
+ $70('planMasterMailBegin').onclick=()=>run('기존 Gmail 인증번호 발송 중…',async()=>{
+  await authorized('masterMailChangeStart');masterChangeProof='';
+  $70('planMasterMailOldStep').hidden=false;$70('planMasterMailNewStep').hidden=true;
+  masterMailNotice('기존 등록 Gmail로 인증번호를 발송했습니다. 5분 안에 입력하세요.');
+ });
+ $70('planMasterMailOldConfirm').onclick=()=>run('기존 Gmail 인증 중…',async()=>{
+  const result=await authorized('masterMailChangeVerifyOld',{code:masterMailPin('planMasterMailOldPin')});
+  if(!result?.changeProof)throw Error('기존 Gmail 인증 결과를 확인할 수 없습니다.');
+  masterChangeProof=result.changeProof;
+  $70('planMasterMailNewStep').hidden=false;
+  masterMailNotice('기존 Gmail 인증 완료. 새 Gmail 주소를 입력하세요.');
+ });
+ $70('planMasterMailSendNew').onclick=()=>run('새 Gmail 인증번호 발송 중…',async()=>{
+  if(!masterChangeProof)throw Error('먼저 기존 Gmail을 인증하세요.');
+  await authorized('masterMailChangeSendNew',{changeProof:masterChangeProof,newEmail:$70('planMasterMailNewAddress').value.trim()});
+  $70('planMasterMailNewVerify').hidden=false;
+  masterMailNotice('새 Gmail로 인증번호를 발송했습니다. 5분 안에 입력하세요.');
+ });
+ $70('planMasterMailFinish').onclick=()=>run('새 Gmail 인증 중…',async()=>{
+  if(!masterChangeProof)throw Error('기존 Gmail 인증이 필요합니다.');
+  await authorized('masterMailChangeFinish',{changeProof:masterChangeProof,code:masterMailPin('planMasterMailNewPin')});
+  masterChangeProof='';
+  for(const id of ['planMasterMailOldPin','planMasterMailNewPin','planMasterMailNewAddress'])$70(id).value='';
+  $70('planMasterMailOldStep').hidden=true;$70('planMasterMailNewStep').hidden=true;
+  $70('planMasterMailNewVerify').hidden=true;
+  masterMailNotice('새 Gmail 이중 인증이 완료되어 주소가 변경되었습니다.');
+ });
  $70('plan71Reload').onclick=()=>run('등록기기 조회 중…',async()=>{const count=await deviceList();status('등록기기 '+count+'대 조회 완료')});
  $70('plan71Issue').onclick=()=>run('일회용 등록코드 발급 중…',async()=>{
   const role=$70('plan71NewRole').value,r=await authorized('adminCreateCode',{role});
@@ -7819,6 +7867,14 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
 #plan72Gate{position:fixed;z-index:2147482900;inset:0;display:flex;justify-content:center;align-items:center;background:#f3f7fc;padding:20px}
 #plan72Card{width:min(95vw,490px);max-height:95dvh;overflow:auto;background:#fff;border:1px solid #d3e1ef;border-radius:14px;box-shadow:0 12px 40px #1834521a;padding:24px;color:#17365b}
 #plan72Card h2{font-size:21px;margin:0 0 7px;color:#14375c}
+#plan72Card .plan72-choice{display:flex;gap:8px;margin:6px 0}
+#plan72Card .plan72-choice label{display:flex;align-items:center;gap:5px;flex:1;margin:0;padding:8px 9px;border:1px solid #c3d3e4;border-radius:7px;font-size:12px;cursor:pointer}
+#plan72Card .plan72-choice input{display:inline;width:auto;margin:0;padding:0;accent-color:#0878f9}
+#plan72Card #plan72MasterFields[hidden],#plan72Card #plan72GeneralFields[hidden]{display:none!important}
+#plan72MailNotice,#planMasterMailNotice{font-size:12px;white-space:pre-wrap;color:#28537c;margin:7px 0}
+#planMasterMailChange{border-top:1px solid #cfdfef;margin-top:10px;padding-top:9px}
+#planMasterMailChange input{font-size:12px;border:1px solid #c3d3e4;border-radius:6px;padding:7px;margin:4px 5px 5px 0;max-width:260px}
+#planMasterMailOldStep[hidden],#planMasterMailNewStep[hidden],#planMasterMailNewVerify[hidden]{display:none!important}
 #plan72Card p{font-size:12px;line-height:1.65;color:#63758d;margin:5px 0 12px}
 #plan72Card label{display:block;margin-top:11px;font-size:12px;font-weight:800}
 #plan72Card input{display:block;width:100%;font-size:15px;padding:11px;border:1px solid #c3d3e4;border-radius:7px;margin:5px 0;box-sizing:border-box}
@@ -7845,9 +7901,11 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
  const g=document.createElement('section');g.id='plan72Gate';g.hidden=true;g.setAttribute('role','dialog');g.setAttribute('aria-modal','true');g.setAttribute('aria-labelledby','plan72Heading');
  g.innerHTML=`<div id="plan72Card">
  <h2 id="plan72Heading">🔐 안전 작업계획서 · 최초 기기등록</h2>
- <p>마스터가 발급한 16자리 등록코드로 이 기기를 등록합니다. 먼저 PC 저장 폴더를 지정해 주세요.</p>
+ <p id="plan72Intro">마스터가 발급한 16자리 등록코드로 이 기기를 등록합니다. 먼저 PC 저장 폴더를 지정해 주세요.</p>
+ <div class="plan72-choice" role="radiogroup" aria-label="기기 등록 유형"><label><input type="radio" name="plan72DeviceType" value="general" checked> 일반</label><label><input type="radio" name="plan72DeviceType" value="master"> 마스터</label></div>
  <label for="plan72Name">기기 이름</label><input id="plan72Name" placeholder="예: 현장사무실 PC" maxlength="60" autocomplete="off">
- <label for="plan72Code">16자리 기기 등록코드</label><input id="plan72Code" placeholder="마스터에게 받은 등록코드" maxlength="19" autocomplete="off" autocapitalize="characters">
+ <div id="plan72GeneralFields"><label for="plan72Code">16자리 기기 등록코드</label><input id="plan72Code" placeholder="마스터에게 받은 등록코드" maxlength="19" autocomplete="off" autocapitalize="characters"></div>
+ <div id="plan72MasterFields" hidden><p>기존 마스터 권한을 Gmail로 복구합니다. 이메일 주소는 표시되지 않습니다.</p><button type="button" id="plan72MasterSend">인증번호 받기</button><label for="plan72MasterPin">Gmail 인증번호</label><input type="text" id="plan72MasterPin" placeholder="6자리 숫자" maxlength="6" inputmode="numeric" autocomplete="one-time-code"><div id="plan72MailNotice" role="status" aria-live="polite"></div></div>
  <label>데이터 저장 폴더</label><button id="plan72Pick" type="button">📁 저장 폴더 지정</button>
  <div id="plan72FolderStatus" role="status">저장 폴더를 아직 선택하지 않았습니다.</div>
  <label>자동 생성 폴더</label><div id="plan72ImageStatus" role="status">그림칸 / 계획서 / 계획서/계획서이미지 / 백업</div>
@@ -7856,6 +7914,25 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
  </div>`;
  document.body.append(g);
  const CRED_KEY='safeplan_server_device_v1', PATH_KEY='safeplan_folder_display_path_v1';
+ const isMasterMail=()=>g.querySelector('input[name="plan72DeviceType"]:checked')?.value==='master';
+ function setMode(){const master=isMasterMail();$72('plan72GeneralFields').hidden=master;$72('plan72MasterFields').hidden=!master;
+  $72('plan72Intro').textContent=master?'등록된 마스터 Gmail로 인증하여 이 기기의 마스터 권한을 복구합니다. 먼저 PC 저장 폴더를 지정해 주세요.':'마스터가 발급한 16자리 등록코드로 이 기기를 등록합니다. 먼저 PC 저장 폴더를 지정해 주세요.';
+  $72('plan72Submit').textContent=master?'마스터 인증 후 등록':'기기 등록';
+  $72('plan72Msg').textContent='';
+ }
+ g.querySelectorAll('input[name="plan72DeviceType"]').forEach(input=>input.addEventListener('change',setMode));
+ setMode();
+ let mailSendBusy=false;
+ $72('plan72MasterSend').onclick=async()=>{
+  if(mailSendBusy)return;
+  const msg=$72('plan72MailNotice');msg.textContent='';
+  if(!planFolderHandle){msg.textContent='먼저 저장 폴더를 선택하세요.';return}
+  if(!$72('plan72Name').value.trim()){msg.textContent='기기 이름을 입력하세요.';return}
+  mailSendBusy=true;$72('plan72MasterSend').disabled=true;
+  try{await window.plan70MasterMailSend(message=>{msg.textContent=message});msg.textContent='등록된 Gmail로 인증번호를 발송했습니다. 5분 안에 입력하세요.'}
+  catch(e){msg.textContent='인증번호 발송 실패: '+e.message}
+  finally{mailSendBusy=false;$72('plan72MasterSend').disabled=false}
+ };
  const cred=()=>{try{let a=JSON.parse(localStorage.getItem(CRED_KEY)||'null');return a&&a.deviceId&&a.deviceToken?a:null}catch(_){return null}};
  let registered=false;
  function setFolderText(){const e=$72('plan72FolderStatus');if(!e)return;e.textContent=planFolderHandle?'선택된 폴더: '+planFolderHandle.name+' (폴더 내용 확인 후 저장)':'저장 폴더를 아직 선택하지 않았습니다.';}
@@ -7873,8 +7950,8 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
   if(submitting)return;
   const msg=$72('plan72Msg');msg.textContent='';
   if(!planFolderHandle){msg.textContent='먼저 저장 폴더를 선택해 주세요.';return}
-  const name=$72('plan72Name').value.trim(),code=$72('plan72Code').value.replace(/\s/g,'').toUpperCase();
-  if(!name||!/^[A-F0-9]{16}$/.test(code)){msg.textContent='기기 이름과 16자리 등록코드를 입력해 주세요.';return}
+  const master=isMasterMail(),name=$72('plan72Name').value.trim(),code=master?$72('plan72MasterPin').value.trim():$72('plan72Code').value.replace(/\s/g,'').toUpperCase();
+  if(!name||(master?!/^\d{6}$/.test(code):!/^[A-F0-9]{16}$/.test(code))){msg.textContent=master?'기기 이름과 6자리 Gmail 인증번호를 입력해 주세요.':'기기 이름과 16자리 등록코드를 입력해 주세요.';return}
   submitting=true;
   $72('plan72Submit').disabled=true;$72('plan72Cancel').disabled=true;
   const originalText=$72('plan72Submit').textContent;
@@ -7882,12 +7959,13 @@ window.plan73StartStorage=()=>plan66InitializeStorage();
   try{
    await window.planSafeFolders.ensure(planFolderHandle);
    await window.planImageStore.useDefault(true);
-   const realName=$72('plan70Label'),realCode=$72('plan70Code');realName.value=name;realCode.value=code;
-   await window.plan70RegisterDevice(name,code,message=>{msg.textContent=message});
+   const realName=$72('plan70Label'),realCode=$72('plan70Code');realName.value=name;realCode.value=master?'':code;
+   if(master)await window.plan70MasterMailVerifyRegister(name,code,message=>{msg.textContent=message});
+   else await window.plan70RegisterDevice(name,code,message=>{msg.textContent=message});
    msg.textContent='기기 등록 및 권한 확인 완료';
-   $72('plan72Code').value='';
+   $72('plan72Code').value='';$72('plan72MasterPin').value='';
   }catch(e){
-   msg.textContent='등록 확인 실패: '+String(e?.message||e)+'\n새 코드 발급 전에 마스터의 등록기기 목록을 확인하세요.';
+   msg.textContent='등록 확인 실패: '+String(e?.message||e)+(master?'\n3회 실패 시 마스터 Gmail 인증만 12시간 잠깁니다.':'\n새 코드 발급 전에 마스터의 등록기기 목록을 확인하세요.');
    console.error('신규 기기등록 오류',e);
   }finally{submitting=false;$72('plan72Submit').disabled=false;$72('plan72Cancel').disabled=false;$72('plan72Submit').textContent=originalText}
  };
